@@ -7,17 +7,46 @@ import math
 import os
 import shutil
 import signal
+import stat
 import struct
 import subprocess
+import sys
 import time
 from pathlib import Path
 
-import tkinter as tk
-from tkinter import messagebox, ttk
+
+def restart_with_tk() -> None:
+    # Homebrew can update python3 before Tk is installed for that version.
+    for directory in os.get_exec_path():
+        candidates = sorted(Path(directory).glob("python3.*"), reverse=True)
+        for candidate in candidates:
+            if not candidate.name.removeprefix("python3.").isdecimal():
+                continue
+            try:
+                probe = subprocess.run(
+                    [candidate.absolute(), "-c", "from tkinter import messagebox, ttk"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if probe.returncode == 0:
+                    os.execv(candidate.absolute(), [str(candidate), *sys.argv])
+            except OSError:
+                continue
+    raise SystemExit("VLC Video Timer requires a Python 3 installation with Tkinter.")
+
+
+try:
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+except ImportError:
+    if __name__ != "__main__":
+        raise
+    restart_with_tk()
 
 
 USER_HOME = Path(os.environ.get("HOME") or Path.home())
 DEFAULT_VIDEO_DIR = USER_HOME / "Downloads" / "vids"
+WD_VIDEO_DIR = Path("/Volumes/WD/pcloud/TV/vids")
 VLC_LOCATIONS = (
     Path("/Applications/VLC.app/Contents/MacOS/VLC"),
     USER_HOME / "Applications/VLC.app/Contents/MacOS/VLC",
@@ -111,16 +140,29 @@ def format_remaining(seconds: float) -> str:
     return f"{minutes} min {secs:02d} sec"
 
 
-def sorted_video_entries(directory: Path) -> list[Path]:
-    """Return MP4 files recursively, oldest to newest."""
-    entries = (path for path in directory.rglob("*") if path.suffix.lower() == ".mp4")
-    return sorted(entries, key=lambda path: (path.stat().st_mtime, path.name.casefold()))
+def sorted_video_entries(*directories: Path) -> list[Path]:
+    """Return MP4 files from all directories, oldest to newest."""
+    entries: dict[Path, float] = {}
+    for directory in directories:
+        try:
+            for path in directory.rglob("*"):
+                if path.suffix.lower() != ".mp4":
+                    continue
+                try:
+                    info = path.stat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    entries[path] = info.st_mtime
+        except OSError:
+            continue
+    return sorted(entries, key=lambda path: (entries[path], path.name.casefold()))
 
 
 class VideoPicker:
-    def __init__(self, parent: tk.Misc, initial_dir: Path) -> None:
+    def __init__(self, parent: tk.Misc, directories: tuple[Path, ...]) -> None:
         self.result: str | None = None
-        self.current_dir = initial_dir if initial_dir.is_dir() else USER_HOME
+        self.directories = directories
 
         self.window = tk.Toplevel(parent)
         self.window.title("Choose an MP4 video")
@@ -135,10 +177,8 @@ class VideoPicker:
 
         top = ttk.Frame(frame)
         top.pack(fill="x", pady=(0, 12))
-        self.path_var = tk.StringVar()
-        ttk.Label(top, textvariable=self.path_var, font=("Helvetica", 18)).pack(
-            side="left"
-        )
+        paths = "\n".join(str(directory) for directory in directories)
+        ttk.Label(top, text=paths, font=("Helvetica", 18)).pack(side="left")
 
         style = ttk.Style(self.window)
         style.configure("VideoPicker.Treeview", font=("Helvetica", 20), rowheight=42)
@@ -169,14 +209,8 @@ class VideoPicker:
         self.window.wait_window()
 
     def refresh(self) -> None:
-        self.path_var.set(str(self.current_dir))
         self.tree.delete(*self.tree.get_children())
-        try:
-            entries = sorted_video_entries(self.current_dir)
-        except OSError as error:
-            messagebox.showerror("Folder unavailable", str(error), parent=self.window)
-            return
-        for path in entries:
+        for path in sorted_video_entries(*self.directories):
             try:
                 modified = time.strftime(
                     "%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime)
@@ -334,7 +368,8 @@ class VideoTimerApp:
         )
 
     def choose_video(self) -> None:
-        selected = VideoPicker(self.root, DEFAULT_VIDEO_DIR).result
+        local_dir = DEFAULT_VIDEO_DIR if DEFAULT_VIDEO_DIR.is_dir() else USER_HOME
+        selected = VideoPicker(self.root, (local_dir, WD_VIDEO_DIR)).result
         if selected:
             self.video_var.set(selected)
 

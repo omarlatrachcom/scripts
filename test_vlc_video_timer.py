@@ -36,3 +36,19 @@ def test_sorted_video_entries_oldest_first(tmp_path):
     os.utime(newest, (300, 300))
 
     assert app.sorted_video_entries(tmp_path) == [oldest, nested, newest]
+
+
+def test_sorted_video_entries_merge_folders(tmp_path):
+    local_dir = tmp_path / "local"
+    wd_dir = tmp_path / "wd"
+    local_dir.mkdir()
+    wd_dir.mkdir()
+    local_video = local_dir / "episode.mp4"
+    wd_video = wd_dir / "episode.mp4"
+    local_video.touch()
+    wd_video.touch()
+    os.utime(local_video, (200, 200))
+    os.utime(wd_video, (100, 100))
+
+    assert app.sorted_video_entries(local_dir, wd_dir) == [wd_video, local_video]
+    assert app.sorted_video_entries(local_dir, tmp_path / "disconnected") == [local_video]
