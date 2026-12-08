@@ -287,6 +287,7 @@ class VideoTimerApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.process: subprocess.Popen | None = None
+        self.source_folder: Path | None = None
         self.timer_window: tk.Toplevel | None = None
         self.duration = 0.0
         self.speed = 2.0
@@ -412,6 +413,15 @@ class VideoTimerApp:
             messagebox.showerror("Could not start VLC", str(error))
             return
 
+        video_path = Path(os.path.abspath(video))
+        self.source_folder = next(
+            (
+                directory
+                for directory in (DEFAULT_VIDEO_DIR, WD_VIDEO_DIR)
+                if directory in video_path.parents
+            ),
+            None,
+        )
         self.duration = duration / speed
         self.speed = speed
         self.elapsed = 0.0
@@ -511,6 +521,11 @@ class VideoTimerApp:
                 os.killpg(self.process.pid, signal.SIGCONT)
                 os.killpg(self.process.pid, signal.SIGTERM)
             except (OSError, ProcessLookupError):
+                pass
+        if self.source_folder is not None:
+            try:
+                subprocess.Popen(["open", str(self.source_folder)])
+            except OSError:
                 pass
         self.root.destroy()
 
