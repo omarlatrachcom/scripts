@@ -162,7 +162,7 @@ def sorted_video_entries(*directories: Path) -> list[Path]:
 class VideoPicker:
     def __init__(self, parent: tk.Misc, directories: tuple[Path, ...]) -> None:
         self.result: str | None = None
-        self.directories = directories
+        self.directories = tuple(directory for directory in directories if directory.is_dir())
 
         self.window = tk.Toplevel(parent)
         self.window.title("Choose an MP4 video")
@@ -175,10 +175,11 @@ class VideoPicker:
         frame = ttk.Frame(self.window, padding=18)
         frame.pack(fill="both", expand=True)
 
-        top = ttk.Frame(frame)
-        top.pack(fill="x", pady=(0, 12))
-        paths = "\n".join(str(directory) for directory in directories)
-        ttk.Label(top, text=paths, font=("Helvetica", 18)).pack(side="left")
+        if self.directories:
+            paths = "\n".join(str(directory) for directory in self.directories)
+            ttk.Label(frame, text=paths, font=("Helvetica", 18)).pack(
+                anchor="w", pady=(0, 12)
+            )
 
         style = ttk.Style(self.window)
         style.configure("VideoPicker.Treeview", font=("Helvetica", 20), rowheight=42)
@@ -368,10 +369,10 @@ class VideoTimerApp:
         )
 
     def choose_video(self) -> None:
-        local_dir = DEFAULT_VIDEO_DIR if DEFAULT_VIDEO_DIR.is_dir() else USER_HOME
-        selected = VideoPicker(self.root, (local_dir, WD_VIDEO_DIR)).result
+        selected = VideoPicker(self.root, (DEFAULT_VIDEO_DIR, WD_VIDEO_DIR)).result
         if selected:
             self.video_var.set(selected)
+            self.play()
 
     def play(self) -> None:
         video = Path(self.video_var.get()).expanduser()
