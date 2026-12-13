@@ -398,6 +398,12 @@ PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
 nohup "$PYTHON_BIN" "$SCRIPT_DIR/$SCRIPT_NAME" > "$LOG_DIR/video-splitter.log" 2>&1 &
 ```
 
+### MP3 to MP4 Converter Automator Launcher
+
+```zsh
+exec "$HOME/Documents/scripts/MP3 to MP4 Converter.command"
+```
+
 ## Troubleshooting Automator Launchers
 
 If an Automator app opens and immediately closes:
