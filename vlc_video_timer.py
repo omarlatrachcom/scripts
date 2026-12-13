@@ -175,11 +175,9 @@ class VideoPicker:
         frame = ttk.Frame(self.window, padding=18)
         frame.pack(fill="both", expand=True)
 
+        self.folder_counts = ttk.Label(frame, font=("Helvetica", 18))
         if self.directories:
-            paths = "\n".join(str(directory) for directory in self.directories)
-            ttk.Label(frame, text=paths, font=("Helvetica", 18)).pack(
-                anchor="w", pady=(0, 12)
-            )
+            self.folder_counts.pack(anchor="w", pady=(0, 12))
 
         style = ttk.Style(self.window)
         style.configure("VideoPicker.Treeview", font=("Helvetica", 20), rowheight=42)
@@ -211,6 +209,7 @@ class VideoPicker:
 
     def refresh(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        counts = dict.fromkeys(self.directories, 0)
         for path in sorted_video_entries(*self.directories):
             try:
                 modified = time.strftime(
@@ -219,6 +218,14 @@ class VideoPicker:
             except OSError:
                 continue
             self.tree.insert("", "end", iid=str(path), values=(path.name, modified))
+            for directory in counts:
+                if path.is_relative_to(directory):
+                    counts[directory] += 1
+
+        self.folder_counts.configure(text="\n".join(
+            f"{directory} ({count} {'video' if count == 1 else 'videos'})"
+            for directory, count in counts.items()
+        ))
 
     def selected_path(self) -> Path | None:
         selection = self.tree.selection()
