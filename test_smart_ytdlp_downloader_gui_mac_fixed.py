@@ -45,6 +45,78 @@ Segunda línea&nbsp;&nbsp;
 """
 
 
+class OutputFolderTests(unittest.TestCase):
+    def test_resume_ignores_subfolders_even_when_all_missing_numbers_exist_there(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            archive = output / "p04"
+            archive.mkdir()
+            for index in range(1, 148):
+                folder = output if index <= 42 else archive
+                (folder / f"{index:03} - episode.mp4").write_bytes(b"video")
+
+            gui = object.__new__(downloader.DownloaderGUI)
+            gui.queue = mock.Mock()
+            gui.queue_log = mock.Mock()
+            gui.queue_progress = mock.Mock()
+            config = {
+                "mode": "playlist", "media_type": "video",
+                "url": "https://example.invalid/playlist", "output_dir": tmp,
+                "wrap_in_folder": False, "use_cookies": False,
+                "want_subs": False, "start_idx": "", "end_idx": "",
+            }
+            with (
+                mock.patch.object(downloader, "maybe_get_playlist_length", return_value=147),
+                mock.patch.object(downloader, "get_playlist_indices", return_value=set(range(1, 148))),
+                mock.patch.object(downloader, "run_download", return_value=0) as run,
+            ):
+                success, _ = gui.download_one(config)
+            self.assertFalse(success)
+            self.assertEqual(run.call_count, downloader.PLAYLIST_REPAIR_ROUNDS)
+            for call in run.call_args_list:
+                self.assertEqual(call.args[1]["playlist_items"], ",".join(map(str, range(43, 148))))
+
+    def test_folder_off_leaves_nested_files_and_empty_folders_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            nested = output / "04 - episode"
+            nested.mkdir()
+            empty = output / "empty"
+            empty.mkdir()
+            files = {"04 - episode.mp4", "00005 - unsafe title.mp4", "video.part", "video.srt", "video.vtt"}
+            for name in files:
+                (nested / name).write_bytes(b"content")
+            log = mock.Mock()
+            self.assertEqual(downloader.existing_playlist_index_width(output), 0)
+            self.assertEqual(downloader.snapshot_all_files(output), set())
+            self.assertEqual(downloader.snapshot_srt_files(output), set())
+            self.assertEqual(downloader.snapshot_vtt_files(output), set())
+            self.assertEqual(downloader.find_residue_files_in_directory(output), [])
+            downloader.reconcile_portable_safe_artifact_names(output, log)
+            downloader.reconcile_download_artifact_layout(output, wrap_in_folder=False, logger=log)
+            downloader.normalize_playlist_index_width(output, width=3, logger=log)
+            self.assertEqual({path.name for path in nested.iterdir()}, files)
+            self.assertTrue(empty.is_dir())
+
+    def test_folder_mode_checks_only_matching_output_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            folder = output / "01 - episode"
+            folder.mkdir()
+            (folder / "01 - episode.mp4").write_bytes(b"video")
+            (folder / "02 - unrelated.mp4").write_bytes(b"other")
+            self.assertEqual(downloader.completed_playlist_indices(output, extensions={"mp4"}), set())
+            self.assertEqual(
+                downloader.completed_playlist_indices(output, extensions={"mp4"}, wrap_in_folder=True),
+                {1},
+            )
+            logger = downloader.GuiLogger(mock.Mock(), output, wrap_in_folder=True)
+            vtt = folder / "01 - episode.pt-orig.vtt"
+            vtt.write_text(SAMPLE_VTT, encoding="utf-8")
+            logger.debug(f"[info] Writing video subtitles to: {vtt}")
+            self.assertEqual(downloader.snapshot_vtt_files(output, logger), {vtt.resolve()})
+
+
 class PlaylistRangeTests(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "Existing folder names use native Windows rules")
     def test_download_preserves_existing_output_folder_names(self) -> None:

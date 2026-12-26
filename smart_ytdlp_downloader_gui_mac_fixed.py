@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -347,13 +348,15 @@ def build_youtube_extractor_args(logger) -> dict:
 
 
 class GuiLogger:
-    def __init__(self, sink, output_dir: str | Path | None = None) -> None:
+    def __init__(self, sink, output_dir: str | Path | None = None, *, wrap_in_folder: bool = False) -> None:
         self.sink = sink
         self.output_dir = Path(output_dir).expanduser().resolve() if output_dir else None
+        self.wrap_in_folder = wrap_in_folder
         # yt-dlp can return exit code 0 even when the requested subtitle
         # language was unavailable. Keep the concrete destinations it says it
         # is writing so the GUI can verify a real SRT before reporting success.
         self.subtitle_destinations: set[Path] = set()
+        self.written_subtitles: set[Path] = set()
         self.subtitle_rate_limit_failures = 0
 
     def _capture_subtitle_rate_limit(self, msg: str) -> None:
@@ -361,20 +364,30 @@ class GuiLogger:
         if "subtitle" in lowered and "http error 429" in lowered:
             self.subtitle_rate_limit_failures += 1
 
-    def _remember_subtitle_destination(self, raw_path: str) -> None:
+    def _remember_subtitle_destination(self, raw_path: str, *, writing: bool = False) -> None:
         path = Path(raw_path).expanduser()
         if path.suffix.lower() not in {".srt", ".vtt"}:
             return
         if not path.is_absolute() and self.output_dir is not None:
             path = self.output_dir / path
-        self.subtitle_destinations.add(path.resolve())
+        path = path.resolve()
+        if self.output_dir is not None and path.parent != self.output_dir:
+            if not (
+                self.wrap_in_folder
+                and path.parent.parent == self.output_dir
+                and path.parent.name == download_artifact_base_name(path.name)
+            ):
+                return
+        self.subtitle_destinations.add(path)
+        if writing:
+            self.written_subtitles.add(path)
 
     def _capture_subtitle_destination(self, msg: str) -> None:
         marker = "Writing video subtitles to:"
         if marker in msg:
             raw_path = msg.split(marker, 1)[1].strip()
             if raw_path:
-                self._remember_subtitle_destination(raw_path)
+                self._remember_subtitle_destination(raw_path, writing=True)
             return
 
         # On resumed runs yt-dlp does not emit "Writing video subtitles to".
@@ -396,9 +409,8 @@ class GuiLogger:
         return valid
 
     def debug(self, msg: str) -> None:
-        cleaned = (msg or "").strip()
-        if cleaned:
-            self.sink(cleaned)
+        # yt-dlp also sends ordinary output through debug().
+        self.info(msg)
 
     def info(self, msg: str) -> None:
         cleaned = (msg or "").strip()
@@ -567,14 +579,19 @@ def get_playlist_indices(url: str, extractor_args: dict, cookiesfrombrowser, log
 PLAYLIST_FILE_INDEX_RE = re.compile(r"^(?P<index>\d+)\s+-\s+")
 
 
-def existing_playlist_index_width(directory: str | Path) -> int:
-    """Return the widest playlist index already present in an output tree."""
+def direct_output_files(directory: str | Path) -> Iterator[Path]:
+    """List only regular files directly in the selected output folder."""
     base = Path(directory).expanduser()
-    if not base.exists():
-        return 0
+    if base.is_dir():
+        for path in base.iterdir():
+            if not path.is_symlink() and path.is_file():
+                yield path
 
+
+def existing_playlist_index_width(directory: str | Path) -> int:
+    """Return the widest playlist index in the selected folder."""
     widest = 0
-    for path in base.rglob("*"):
+    for path in direct_output_files(directory):
         match = PLAYLIST_FILE_INDEX_RE.match(path.name)
         if match:
             widest = max(widest, len(match.group("index")))
@@ -587,19 +604,10 @@ def normalize_playlist_index_width(
     width: int,
     logger,
 ) -> tuple[int, int]:
-    """Pad existing playlist prefixes to ``width`` without overwriting files.
-
-    Both downloaded artifacts and optional per-item wrapper directories are
-    handled. Children are renamed before their parent wrapper directory.
-    """
-    base = Path(directory).expanduser()
-    if not base.exists():
-        return 0, 0
-
+    """Pad top-level playlist prefixes without overwriting files."""
     renamed = 0
     conflicts = 0
-    paths = sorted(base.rglob("*"), key=lambda path: len(path.parts), reverse=True)
-    for source in paths:
+    for source in list(direct_output_files(directory)):
         match = PLAYLIST_FILE_INDEX_RE.match(source.name)
         if match is None:
             continue
@@ -624,20 +632,39 @@ def normalize_playlist_index_width(
     return renamed, conflicts
 
 
+def wrapped_playlist_files(directory: str | Path, extensions: set[str]) -> Iterator[Path]:
+    """Check exact output filenames in Folder mode without listing any subfolder."""
+    base = Path(directory).expanduser()
+    if not base.is_dir():
+        return
+    suffixes = set(extensions)
+    if "srt" in extensions:
+        for language in PREDEFINED_SUBTITLE_LANGUAGES:
+            suffixes.update((f"{language}.srt", f"{language}-orig.srt"))
+    for folder in base.iterdir():
+        if not PLAYLIST_FILE_INDEX_RE.match(folder.name) or folder.is_symlink() or not folder.is_dir():
+            continue
+        for suffix in suffixes:
+            path = folder / f"{folder.name}.{suffix}"
+            if not path.is_symlink() and path.is_file():
+                yield path
+
+
 def completed_playlist_indices(
     directory: str | Path,
     *,
     extensions: set[str],
+    wrap_in_folder: bool = False,
 ) -> set[int]:
     """Return playlist indices with a non-empty finished artifact."""
-    base = Path(directory).expanduser()
-    if not base.exists():
-        return set()
-
     normalized_extensions = {extension.lower().lstrip(".") for extension in extensions}
     completed: set[int] = set()
-    for path in base.rglob("*"):
-        if not path.is_file() or path.stat().st_size <= 0:
+    files = (
+        wrapped_playlist_files(directory, normalized_extensions)
+        if wrap_in_folder else direct_output_files(directory)
+    )
+    for path in files:
+        if path.stat().st_size <= 0 or looks_like_yt_dlp_residue(path):
             continue
         if path.suffix.lower().lstrip(".") not in normalized_extensions:
             continue
@@ -671,11 +698,6 @@ def download_artifact_base_name(name: str) -> str | None:
         return None
     base_name = name[: suffix_match.start()]
     return base_name or None
-
-
-def artifact_layout_key(name: str) -> str:
-    """Normalize trailing punctuation yt-dlp may rewrite in directory names."""
-    return name.rstrip(" .#")
 
 
 def portable_safe_title(title: str) -> str:
@@ -758,9 +780,7 @@ def reconcile_portable_safe_artifact_names(directory: str | Path, logger) -> int
 
     plan: list[tuple[Path, Path]] = []
     destinations: dict[Path, list[Path]] = {}
-    for source in base.rglob("*"):
-        if not source.is_file():
-            continue
+    for source in direct_output_files(base):
         safe_name = portable_safe_download_artifact_name(source.name)
         if not safe_name or safe_name == source.name:
             continue
@@ -812,56 +832,11 @@ def reconcile_portable_safe_artifact_names(directory: str | Path, logger) -> int
     return len(safe_plan)
 
 
-def reconcile_portable_safe_wrapper_folder_names(directory: str | Path, logger) -> int:
-    """Rename same-named artifact folders to the portable-safe policy."""
-    base = Path(directory).expanduser()
-    if not base.exists():
-        return 0
-
-    renamed = 0
-    for source in sorted(path for path in base.iterdir() if path.is_dir()):
-        safe_folder_artifact = portable_safe_download_artifact_name(f"{source.name}.mp4")
-        safe_folder_name = (
-            download_artifact_base_name(safe_folder_artifact)
-            if safe_folder_artifact is not None
-            else None
-        )
-        if not safe_folder_name or safe_folder_name == source.name:
-            continue
-
-        contains_matching_artifact = any(
-            path.is_file() and download_artifact_base_name(path.name) == safe_folder_name
-            for path in source.iterdir()
-        )
-        if not contains_matching_artifact:
-            continue
-
-        destination = source.with_name(safe_folder_name)
-        if destination.exists():
-            logger(
-                f"WARNING: Portable-safe folder rename skipped because the destination exists: "
-                f"{destination.name}"
-            )
-            continue
-        try:
-            source.rename(destination)
-        except Exception as exc:
-            logger(f"WARNING: Could not rename wrapper folder '{source.name}': {exc}")
-        else:
-            renamed += 1
-            logger(f"> Portable-safe folder rename: {source.name} -> {destination.name}")
-
-    if renamed:
-        logger(f"> Filename reconciliation renamed {renamed} wrapper folder(s) to portable-safe names.")
-    return renamed
-
-
 @dataclass
 class LayoutReconciliationStats:
     moved_files: int = 0
     skipped_conflicts: int = 0
     failed_files: int = 0
-    removed_empty_folders: int = 0
 
 
 def reconcile_download_artifact_layout(
@@ -870,80 +845,34 @@ def reconcile_download_artifact_layout(
     wrap_in_folder: bool,
     logger,
 ) -> LayoutReconciliationStats:
-    """Make existing artifacts match the active wrapped/unwrapped layout."""
+    """Only move top-level files when Folder mode is explicitly enabled."""
     base = Path(directory).expanduser()
     stats = LayoutReconciliationStats()
-    if not base.exists():
+    if not wrap_in_folder:
         return stats
 
-    if wrap_in_folder:
-        candidates = [
-            path
-            for path in base.iterdir()
-            if path.is_file() and download_artifact_base_name(path.name)
-        ]
-        for source in sorted(candidates):
-            artifact_base = download_artifact_base_name(source.name)
-            if artifact_base is None:
-                continue
-            folder = base / artifact_base
-            destination = folder / source.name
-            if destination.exists():
-                stats.skipped_conflicts += 1
-                logger(f"WARNING: Folder wrapping skipped because this file already exists: {destination}")
-                continue
-            try:
-                folder.mkdir(parents=False, exist_ok=True)
-                source.rename(destination)
-            except Exception as exc:
-                stats.failed_files += 1
-                logger(f"WARNING: Could not wrap existing artifact '{source.name}': {exc}")
-            else:
-                stats.moved_files += 1
-                logger(f"> Wrapped existing artifact: {source.name} -> {folder.name}/")
-    else:
-        for folder in sorted(path for path in base.iterdir() if path.is_dir()):
-            for source in sorted(path for path in folder.iterdir() if path.is_file()):
-                artifact_base = download_artifact_base_name(source.name)
-                if artifact_base is None:
-                    continue
-                safe_folder_artifact = portable_safe_download_artifact_name(f"{folder.name}.mp4")
-                safe_folder_base = (
-                    download_artifact_base_name(safe_folder_artifact)
-                    if safe_folder_artifact is not None
-                    else None
-                )
-                matching_folder_names = {folder.name}
-                if safe_folder_base is not None:
-                    matching_folder_names.add(safe_folder_base)
-                if artifact_layout_key(artifact_base) not in {
-                    artifact_layout_key(name) for name in matching_folder_names
-                }:
-                    continue
-                destination = base / source.name
-                if destination.exists():
-                    stats.skipped_conflicts += 1
-                    logger(f"WARNING: Folder unwrapping skipped because this file already exists: {destination}")
-                    continue
-                try:
-                    source.rename(destination)
-                except Exception as exc:
-                    stats.failed_files += 1
-                    logger(f"WARNING: Could not unwrap existing artifact '{source.name}': {exc}")
-                else:
-                    stats.moved_files += 1
-                    logger(f"> Unwrapped existing artifact: {folder.name}/{source.name}")
-
-            try:
-                folder.rmdir()
-            except OSError:
-                pass
-            else:
-                stats.removed_empty_folders += 1
-
-    layout_name = "wrapped" if wrap_in_folder else "unwrapped"
+    candidates = [path for path in direct_output_files(base) if download_artifact_base_name(path.name)]
+    for source in sorted(candidates):
+        artifact_base = download_artifact_base_name(source.name)
+        if artifact_base is None:
+            continue
+        folder = base / artifact_base
+        destination = folder / source.name
+        if folder.is_symlink() or destination.exists():
+            stats.skipped_conflicts += 1
+            logger(f"WARNING: Folder wrapping skipped because this file already exists: {destination}")
+            continue
+        try:
+            folder.mkdir(parents=False, exist_ok=True)
+            source.rename(destination)
+        except Exception as exc:
+            stats.failed_files += 1
+            logger(f"WARNING: Could not wrap existing artifact '{source.name}': {exc}")
+        else:
+            stats.moved_files += 1
+            logger(f"> Wrapped existing artifact: {source.name} -> {folder.name}/")
     logger(
-        f"> Layout reconciliation ({layout_name}): moved {stats.moved_files} file(s), "
+        f"> Layout reconciliation (wrapped): moved {stats.moved_files} file(s), "
         f"skipped {stats.skipped_conflicts} conflict(s), failed {stats.failed_files} file(s)."
     )
     return stats
@@ -1055,10 +984,7 @@ class ResidueCleanupStats:
 
 
 def snapshot_all_files(directory: str | Path) -> set[Path]:
-    base = Path(directory).expanduser()
-    if not base.exists():
-        return set()
-    return {path.resolve() for path in base.rglob("*") if path.is_file()}
+    return {path.resolve() for path in direct_output_files(directory)}
 
 
 def looks_like_yt_dlp_residue(path: Path) -> bool:
@@ -1115,10 +1041,7 @@ def cleanup_new_residue_since(before_files: set[Path], directory: str | Path, lo
 
 
 def find_residue_files_in_directory(directory: str | Path) -> list[Path]:
-    base = Path(directory).expanduser()
-    if not base.exists():
-        return []
-    return sorted(path.resolve() for path in base.rglob('*') if path.is_file() and looks_like_yt_dlp_residue(path))
+    return sorted(path.resolve() for path in direct_output_files(directory) if looks_like_yt_dlp_residue(path))
 
 
 def parse_srt_time(value: str) -> int:
@@ -1244,11 +1167,15 @@ def fix_srt_overlaps_file(path: Path, *, gap_ms: int = 1, min_cue_ms: int = 1) -
     }
 
 
-def snapshot_srt_files(directory: str | Path) -> set[Path]:
-    base = Path(directory).expanduser()
-    if not base.exists():
-        return set()
-    return {path.resolve() for path in base.rglob("*.srt") if path.is_file()}
+def snapshot_srt_files(directory: str | Path, download_logger: GuiLogger | None = None) -> set[Path]:
+    files = {path.resolve() for path in direct_output_files(directory) if path.suffix.lower() == ".srt"}
+    if isinstance(download_logger, GuiLogger) and download_logger.wrap_in_folder:
+        # Include exact wrapped paths reported by yt-dlp, including arbitrary original languages.
+        files.update(
+            path.with_suffix(".srt") for path in download_logger.written_subtitles
+            if path.with_suffix(".srt").is_file()
+        )
+    return files
 
 
 def is_valid_srt_file(path: Path) -> bool:
@@ -1261,15 +1188,18 @@ def is_valid_srt_file(path: Path) -> bool:
         return False
 
 
-def snapshot_valid_srt_files(directory: str | Path) -> set[Path]:
-    return {path for path in snapshot_srt_files(directory) if is_valid_srt_file(path)}
+def snapshot_valid_srt_files(directory: str | Path, download_logger: GuiLogger | None = None) -> set[Path]:
+    return {path for path in snapshot_srt_files(directory, download_logger) if is_valid_srt_file(path)}
 
 
-def snapshot_vtt_files(directory: str | Path) -> set[Path]:
-    base = Path(directory).expanduser()
-    if not base.exists():
-        return set()
-    return {path.resolve() for path in base.rglob("*.vtt") if path.is_file()}
+def snapshot_vtt_files(directory: str | Path, download_logger: GuiLogger | None = None) -> set[Path]:
+    files = {path.resolve() for path in direct_output_files(directory) if path.suffix.lower() == ".vtt"}
+    if isinstance(download_logger, GuiLogger) and download_logger.wrap_in_folder:
+        files.update(
+            path for path in download_logger.written_subtitles
+            if path.suffix.lower() == ".vtt" and path.is_file()
+        )
+    return files
 
 
 def convert_vtt_to_srt_file(vtt_path: Path, srt_path: Path | None = None) -> Path:
@@ -1401,7 +1331,8 @@ def convert_vtt_subtitles_in_directory(
 def run_download(urls: list[str], ydl_opts: dict, *, retry_without_cookies: bool, logger) -> int:
     """Run yt-dlp and repair only VTT subtitles created by this operation."""
     output_dir = ydl_opts.get("paths", {}).get("home")
-    before_vtt_files = snapshot_vtt_files(output_dir) if output_dir else set()
+    download_logger = ydl_opts.get("logger")
+    before_vtt_files = snapshot_vtt_files(output_dir, download_logger) if output_dir else set()
     result = _run_download(
         urls,
         ydl_opts,
@@ -1409,7 +1340,7 @@ def run_download(urls: list[str], ydl_opts: dict, *, retry_without_cookies: bool
         logger=logger,
     )
     if output_dir:
-        new_vtt_files = snapshot_vtt_files(output_dir) - before_vtt_files
+        new_vtt_files = snapshot_vtt_files(output_dir, download_logger) - before_vtt_files
         conversion_stats = convert_vtt_subtitles_in_directory(
             output_dir,
             logger,
@@ -1468,7 +1399,7 @@ def run_optional_auto_sub_fallback(
     retry_without_cookies: bool,
     logger,
 ) -> SubtitleCleanupStats:
-    before_files = snapshot_valid_srt_files(output_dir)
+    before_files = snapshot_valid_srt_files(output_dir, base_opts.get("logger"))
     matching_original_langs = matching_original_subtitle_languages(
         base_opts["subtitleslangs"]
     )
@@ -1493,7 +1424,7 @@ def run_optional_auto_sub_fallback(
             retry_without_cookies=retry_without_cookies,
             logger=logger,
         )
-        after_matching_original = snapshot_valid_srt_files(output_dir)
+        after_matching_original = snapshot_valid_srt_files(output_dir, base_opts.get("logger"))
         new_matching_originals = sorted(after_matching_original - before_files)
         if new_matching_originals:
             logger(
@@ -1532,7 +1463,7 @@ def run_optional_auto_sub_fallback(
         "AUTO-generated captions..."
     )
     result = run_download(urls, fallback_opts, retry_without_cookies=retry_without_cookies, logger=logger)
-    after_files = snapshot_valid_srt_files(output_dir)
+    after_files = snapshot_valid_srt_files(output_dir, base_opts.get("logger"))
 
     # YouTube currently withholds some automatic-caption tracks from yt-dlp's
     # default web clients unless a per-video subtitle PO token is supplied.
@@ -1555,7 +1486,7 @@ def run_optional_auto_sub_fallback(
         # file. A successful embedded retry should clear a non-zero result
         # from the unproductive default attempt.
         result = embedded_result
-        after_files = snapshot_valid_srt_files(output_dir)
+        after_files = snapshot_valid_srt_files(output_dir, base_opts.get("logger"))
 
     new_auto_srt_files = sorted(after_files - before_files)
     cleanup_stats = run_auto_subtitle_cleanup(new_auto_srt_files, logger)
@@ -2575,7 +2506,6 @@ class DownloaderGUI:
             self.queue_log(f"Type: {job['mode']} | Output: {job['output_dir']}")
             success, summary = self.download_one(item_config)
             reconcile_portable_safe_artifact_names(job["output_dir"], self.queue_log)
-            reconcile_portable_safe_wrapper_folder_names(job["output_dir"], self.queue_log)
             results.append((success, summary))
             self.queue_log(
                 f"######## Item {position} {'completed' if success else 'failed'} ########"
@@ -2679,7 +2609,6 @@ class DownloaderGUI:
             extractor_args = build_youtube_extractor_args(logger)
 
             reconcile_portable_safe_artifact_names(config["output_dir"], logger)
-            reconcile_portable_safe_wrapper_folder_names(config["output_dir"], logger)
             reconcile_download_artifact_layout(
                 config["output_dir"],
                 wrap_in_folder=bool(config["wrap_in_folder"]),
@@ -2688,7 +2617,7 @@ class DownloaderGUI:
             before_files = snapshot_all_files(config["output_dir"])
             before_valid_srt_files = snapshot_valid_srt_files(config["output_dir"])
 
-            ytdlp_logger = GuiLogger(logger, config["output_dir"])
+            ytdlp_logger = GuiLogger(logger, config["output_dir"], wrap_in_folder=config["wrap_in_folder"])
             common_opts: dict = {
                 "continuedl": True,
                 "overwrites": False,
@@ -2937,7 +2866,13 @@ class DownloaderGUI:
                 completed_numbers = completed_playlist_indices(
                     config["output_dir"],
                     extensions=extensions,
+                    wrap_in_folder=config["wrap_in_folder"],
                 )
+                if config["wrap_in_folder"] and "srt" in extensions:
+                    for path in ytdlp_logger.valid_srt_destinations():
+                        match = PLAYLIST_FILE_INDEX_RE.match(path.name)
+                        if match:
+                            completed_numbers.add(int(match["index"]))
                 if not reverse_playlist:
                     return completed_numbers
                 return {
@@ -3013,7 +2948,7 @@ class DownloaderGUI:
                     matching_original_targets = missing_subtitle_indices()
                     if matching_original_langs and matching_original_targets:
                         before_matching_originals = snapshot_valid_srt_files(
-                            config["output_dir"]
+                            config["output_dir"], ytdlp_logger
                         )
                         logger(
                             "> Matching-language subtitle pass: trying auto-generated source captions for "
@@ -3040,7 +2975,7 @@ class DownloaderGUI:
                         ) or result
                         matching_cleanup = run_auto_subtitle_cleanup(
                             sorted(
-                                snapshot_valid_srt_files(config["output_dir"])
+                                snapshot_valid_srt_files(config["output_dir"], ytdlp_logger)
                                 - before_matching_originals
                             ),
                             logger,
@@ -3062,7 +2997,7 @@ class DownloaderGUI:
                         else set()
                     )
                     if auto_targets:
-                        before_srt_files = snapshot_srt_files(config["output_dir"])
+                        before_srt_files = snapshot_srt_files(config["output_dir"], ytdlp_logger)
                         logger(
                             f"> AUTO subtitle pass: trying original-language captions for "
                             f"{len(auto_targets)} item(s): {format_playlist_items(auto_targets)}"
@@ -3084,7 +3019,7 @@ class DownloaderGUI:
                             [url], auto_opts, retry_without_cookies=True, logger=logger
                         ) or result
                         new_auto_srt_files = sorted(
-                            snapshot_srt_files(config["output_dir"]) - before_srt_files
+                            snapshot_srt_files(config["output_dir"], ytdlp_logger) - before_srt_files
                         )
                         cleanup_stats = run_auto_subtitle_cleanup(new_auto_srt_files, logger)
 
@@ -3095,7 +3030,7 @@ class DownloaderGUI:
                                 f"missing. Retrying those captions through YouTube's embedded client "
                                 f"(PO-token workaround): {format_playlist_items(embedded_targets)}"
                             )
-                            before_embedded_srt_files = snapshot_srt_files(config["output_dir"])
+                            before_embedded_srt_files = snapshot_srt_files(config["output_dir"], ytdlp_logger)
                             embedded_opts = build_embedded_subtitle_fallback_opts(
                                 {
                                     **auto_opts,
@@ -3110,7 +3045,7 @@ class DownloaderGUI:
                             )
                             result = embedded_result or result
                             new_embedded_srt_files = sorted(
-                                snapshot_srt_files(config["output_dir"])
+                                snapshot_srt_files(config["output_dir"], ytdlp_logger)
                                 - before_embedded_srt_files
                             )
                             embedded_cleanup = run_auto_subtitle_cleanup(
